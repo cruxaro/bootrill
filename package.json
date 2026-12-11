@@ -1,0 +1,25 @@
+{
+  "name": "bootrill",
+  "version": "0.1.0",
+  "description": "A local firmware rollout controller and deterministic fleet simulator",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "bootrill": "./bin/bootrill.js"
+  },
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "license": "MIT",
+  "files": [
+    "bin",
+    "lib",
+    "docs",
+    "examples",
+    "CHANGELOG.md",
+    "SECURITY.md"
+  ]
+}
