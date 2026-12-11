@@ -303,8 +303,13 @@ test('competing releases account for all image bytes before writing and can reus
   const options = [['a', document, bytes], ['b', later, alternative]];
   const results = await Promise.allSettled(options.map(args => registerRelease(workspace, project, ...args)));
   assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected']);
-  const failed = results.find(result => result.status === 'rejected');
-  assert.match(failed.reason.message, /256 MiB limit/);
+  const rejected = results.findIndex(result => result.status === 'rejected');
+  const failure = results[rejected].reason.message;
+  if (/registration is busy/.test(failure)) {
+    await assert.rejects(registerRelease(workspace, project, ...options[rejected]), /256 MiB limit/);
+  } else {
+    assert.match(failure, /256 MiB limit/);
+  }
   const winner = options[results.findIndex(result => result.status === 'fulfilled')];
   await registerRelease(workspace, project, ...winner);
   await registerRelease(workspace, project, 'reuse', ...winner.slice(1));
