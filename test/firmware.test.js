@@ -333,6 +333,23 @@ test('recovering a staged release drops only its own unreferenced link', async t
   assert.equal(await recoverRelease(workspace, project), false);
 });
 
+test('release recovery rejects a symlinked artifact directory and preserves its target', async t => {
+  const workspace = await releaseWorkspace(t);
+  assert.equal(await recoverRelease(workspace, project), false);
+  const external = await mkdtemp(join(tmpdir(), 'bootrill-recovery-target-'));
+  t.after(() => rm(external, { recursive: true, force: true }));
+  const stage = join(external, '.release-pending');
+  const file = join(stage, 'image-' + document.manifest.sha256);
+  const linked = join(external, document.manifest.sha256 + '.bin');
+  await mkdir(stage);
+  await writeFile(file, bytes);
+  await link(file, linked);
+  await symlink(external, join(workspace, 'artifacts'));
+  await assert.rejects(recoverRelease(workspace, project), /real directories/);
+  assert.deepEqual(await readFile(file), bytes);
+  assert.deepEqual(await readFile(linked), bytes);
+});
+
 test('CLI resumes the durable canary demo across processes', async t => {
   const workspace = await mkdtemp(join(tmpdir(), 'bootrill-cli-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
