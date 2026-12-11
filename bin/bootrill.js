@@ -2,8 +2,8 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { parseArgs } from 'node:util';
-import { MAX_ARTIFACT_BYTES, count, readBounded, requireCondition, signManifest, verifyManifest } from '../lib/manifest.js';
-import { appendEvent, checkArtifact, readJournal, storeArtifact } from '../lib/journal.js';
+import { MAX_ARTIFACT_BYTES, count, readBounded, requireCondition, signManifest } from '../lib/manifest.js';
+import { appendEvent, checkArtifact, readJournal, recoverRelease, registerRelease } from '../lib/journal.js';
 import { project, status } from '../lib/controller.js';
 
 const help = `Bootrill | Local firmware rollout simulator
@@ -18,6 +18,7 @@ Initialize and prepare
        --sequence N --output JSON
   enroll DEVICE --hardware CLASS --version VERSION
   release RELEASE --manifest JSON --artifact FILE
+  recover-release --offline  Inspect and clear interrupted registration staging
 
 Run and inspect
   start ROLLOUT --release RELEASE [--devices ID,ID] [--canary 1] [--wave-size 4]
@@ -41,6 +42,7 @@ const optionsByCommand = {
   sign: ['private-key', 'artifact', 'hardware', 'version', 'sequence', 'output'],
   enroll: ['hardware', 'version'],
   release: ['manifest', 'artifact'],
+  'recover-release': [],
   start: ['release', 'devices', 'canary', 'wave-size', 'max-attempts', 'retry-delay', 'health-samples', 'timeout'],
   tick: ['steps'],
   status: [],
@@ -84,6 +86,7 @@ async function main(command, args) {
   const names = Object.fromEntries(optionsByCommand[command].map(name => [name, string]));
   const offline = command === 'keygen' || command === 'sign';
   const options = offline ? names : { ...names, workspace: string, json: boolean };
+  if (command === 'recover-release') options.offline = boolean;
   const { values, positionals } = parseArgs({ args, options, allowPositionals: true, strict: true });
   requireCondition(positionals.length === (Object.hasOwn(positionCounts, command) ? positionCounts[command] : 0),
     'Unexpected or missing positional arguments. Run bootrill help.');
@@ -122,16 +125,17 @@ async function main(command, args) {
     case 'release': {
       const document = await readJSON(option(values, 'manifest'));
       const bytes = await readBounded(option(values, 'artifact'), MAX_ARTIFACT_BYTES);
-      const registered = await put(async state => {
-        requireCondition(state.trust, 'Initialize the workspace first.');
-        requireCondition(!state.releases.has(id), 'Release already exists.');
-        const manifest = verifyManifest(document, state.trust);
-        await storeArtifact(workspace, manifest, bytes);
-        return { type: 'release', id, document };
-      });
+      const registered = await registerRelease(workspace, project, id, document, bytes);
       const manifest = registered.state.releases.get(id);
       if (values.json) console.log(JSON.stringify({ release: id, ...manifest }, null, 2));
       else console.log('Registered release ' + id + ' (' + manifest.version + ', SHA-256 ' + manifest.sha256 + ').');
+      return;
+    }
+    case 'recover-release': {
+      requireCondition(values.offline, 'Stop all release and recovery commands in this workspace, then pass --offline.');
+      const recovered = await recoverRelease(workspace, project);
+      if (values.json) console.log(JSON.stringify({ recovered }));
+      else console.log(recovered ? 'Cleared interrupted release staging.' : 'No interrupted release staging found.');
       return;
     }
     case 'start': {
@@ -141,7 +145,7 @@ async function main(command, args) {
         requireCondition(manifest, 'Release is not registered.');
         requireCondition(await checkArtifact(workspace, manifest), 'Stored artifact failed verification.');
         return {
-          type: 'start', id, release, devices: values.devices === undefined ? null : values.devices.split(','),
+          type: 'start', id, release, pinFallbackBank: true, devices: values.devices === undefined ? null : values.devices.split(','),
           canary: integer(values, 'canary', 1, 1, 48), waveSize: integer(values, 'wave-size', 4, 1, 48),
           maxAttempts: integer(values, 'max-attempts', 2, 1, 6), retryDelay: integer(values, 'retry-delay', 2, 1, 12),
           healthSamples: integer(values, 'health-samples', 2, 1, 6), timeout: integer(values, 'timeout', 24, 8, 60),
@@ -208,9 +212,8 @@ async function demo(scenario, workspace, put) {
     await put({ type: 'faults', device: 'bench-01', faults: [{ stage: 'download', kind: 'disconnect', times: 1 },
       { stage: 'report', kind: 'stale', times: 1 }] });
   }
-  await storeArtifact(workspace, document.manifest, bytes);
-  await put({ type: 'release', id: 'bench-stable', document });
-  return put({ type: 'start', id: 'bench-rollout', release: 'bench-stable', devices: null, canary: 1,
+  await registerRelease(workspace, project, 'bench-stable', document, bytes);
+  return put({ type: 'start', id: 'bench-rollout', release: 'bench-stable', pinFallbackBank: true, devices: null, canary: 1,
     waveSize: 2, maxAttempts: 2, retryDelay: 2, healthSamples: 2, timeout: 24 });
 }
 

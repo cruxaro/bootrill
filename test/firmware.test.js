@@ -2,12 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { appendEvent, checkArtifact, readJournal, storeArtifact } from '../lib/journal.js';
+import { appendEvent, checkArtifact, MAX_ARTIFACT_STORE_BYTES, readJournal, recoverRelease, registerRelease } from '../lib/journal.js';
 import { matchesArtifact, readBounded, signManifest, verifyManifest } from '../lib/manifest.js';
 import { project, status } from '../lib/controller.js';
 
@@ -18,7 +18,7 @@ const keys = () => generateKeyPairSync('ed25519', {
 const bytes = Buffer.from('fixture-image-2.0.0');
 const signing = keys();
 const document = signManifest(signing.privateKey, bytes, 'board-v1', '2.0.0', 2);
-const start = (overrides = {}) => ({ type: 'start', id: 'rollout-1', release: 'stable', devices: null,
+const start = (overrides = {}) => ({ type: 'start', id: 'rollout-1', release: 'stable', devices: null, pinFallbackBank: true,
   canary: 1, waveSize: 2, maxAttempts: 2, retryDelay: 2, healthSamples: 2, timeout: 18, ...overrides });
 
 function fixture() {
@@ -209,6 +209,20 @@ test('rollback restores the prior image even when two releases share a version l
   assert.equal(fleet.status().rollout.status, 'rolled_back');
 });
 
+test('rollback restores the recorded physical bank when both banks contain the exact same image', () => {
+  const fleet = fixture();
+  fleet.put(start({ devices: ['rill-01'] }));
+  fleet.advance(10);
+  assert.equal(fleet.status().devices[0].reportedBank, 'B');
+  fleet.put(start({ id: 'same-release-again', devices: ['rill-01'] }));
+  fleet.advance(10);
+  assert.equal(fleet.status().devices[0].reportedBank, 'A');
+  fleet.put({ type: 'rollback' });
+  fleet.advance(1);
+  assert.equal(fleet.status().devices[0].reportedBank, 'B');
+  assert.equal(fleet.status().rollout.status, 'rolled_back');
+});
+
 test('journal publishes competing revisions without overwriting and detects altered records', async t => {
   const workspace = await mkdtemp(join(tmpdir(), 'bootrill-journal-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
@@ -227,9 +241,11 @@ test('journal publishes competing revisions without overwriting and detects alte
 test('artifact storage detects corruption, large inputs and symlinks', async t => {
   const workspace = await mkdtemp(join(tmpdir(), 'bootrill-artifact-'));
   t.after(() => rm(workspace, { recursive: true, force: true }));
-  await storeArtifact(workspace, document.manifest, bytes);
+  await appendEvent(workspace, project, () => ({ type: 'init', publicKey: signing.publicKey }), { initialize: true });
+  await registerRelease(workspace, project, 'stable', document, bytes);
   assert.equal(await checkArtifact(workspace, document.manifest), true);
-  await storeArtifact(workspace, document.manifest, bytes);
+  await registerRelease(workspace, project, 'stable', document, bytes);
+  assert.equal((await readJournal(workspace, project)).records.length, 2);
   const file = join(workspace, 'artifacts', document.manifest.sha256 + '.bin');
   const alias = join(workspace, 'alias');
   await symlink(file, alias);
@@ -237,6 +253,84 @@ test('artifact storage detects corruption, large inputs and symlinks', async t =
   await assert.rejects(readBounded(file, 1), /byte limit/);
   await writeFile(file, Buffer.alloc(bytes.length));
   assert.equal(await checkArtifact(workspace, document.manifest), false);
+});
+
+async function releaseWorkspace(t) {
+  const workspace = await mkdtemp(join(tmpdir(), 'bootrill-release-'));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  await appendEvent(workspace, project, () => ({ type: 'init', publicKey: signing.publicKey }), { initialize: true });
+  return workspace;
+}
+
+test('rejected release IDs, conflicting retries, and release-count limits consume no image storage', async t => {
+  const workspace = await releaseWorkspace(t);
+  await registerRelease(workspace, project, 'stable', document, bytes);
+  for (let i = 0; i < 63; i++) {
+    await appendEvent(workspace, project, () => ({ type: 'release', id: 'prior-' + i, document }));
+  }
+  for (let i = 0; i < 3; i++) {
+    const rejected = Buffer.from('rejected image ' + i);
+    const doc = signManifest(signing.privateKey, rejected, 'board-v1', '2.0.2', 3 + i);
+    await assert.rejects(registerRelease(workspace, project, '../bad-' + i, doc, rejected), /Release ID must contain/);
+    await assert.rejects(registerRelease(workspace, project, 'stable', doc, rejected), /different manifest/);
+    await assert.rejects(registerRelease(workspace, project, 'excess-' + i, doc, rejected), /release limit/);
+  }
+  assert.deepEqual(await readdir(join(workspace, 'artifacts')), [document.manifest.sha256 + '.bin']);
+});
+
+test('journal size validation rejects a release before staging image bytes', async t => {
+  const workspace = await releaseWorkspace(t);
+  const largeRecord = (state, event) => {
+    const result = project(state, event);
+    if (event?.type === 'release') result.effects.push({ payload: 'x'.repeat(96 * 1024) });
+    return result;
+  };
+  await assert.rejects(registerRelease(workspace, largeRecord, 'stable', document, bytes), /record exceeds its byte limit/);
+  assert.deepEqual(await readdir(join(workspace, 'artifacts')), []);
+  assert.equal((await readJournal(workspace, project)).records.length, 1);
+});
+
+test('competing releases account for all image bytes before writing and can reuse a stored digest', async t => {
+  const workspace = await releaseWorkspace(t);
+  const artifacts = join(workspace, 'artifacts');
+  await mkdir(artifacts);
+  // The quota uses logical bytes, so a sparse filler exercises the real bound cheaply.
+  const filler = join(artifacts, 'f'.repeat(64) + '.bin');
+  await writeFile(filler, '');
+  await truncate(filler, MAX_ARTIFACT_STORE_BYTES - bytes.length);
+  const alternative = Buffer.alloc(bytes.length, 65);
+  const later = signManifest(signing.privateKey, alternative, 'board-v1', '2.0.1', 3);
+  const options = [['a', document, bytes], ['b', later, alternative]];
+  const results = await Promise.allSettled(options.map(args => registerRelease(workspace, project, ...args)));
+  assert.deepEqual(results.map(result => result.status).sort(), ['fulfilled', 'rejected']);
+  const failed = results.find(result => result.status === 'rejected');
+  assert.match(failed.reason.message, /256 MiB limit/);
+  const winner = options[results.findIndex(result => result.status === 'fulfilled')];
+  await registerRelease(workspace, project, ...winner);
+  await registerRelease(workspace, project, 'reuse', ...winner.slice(1));
+  const { state } = await readJournal(workspace, project);
+  assert.equal(state.releases.size, 2);
+  assert.equal((await readdir(artifacts)).length, 2);
+});
+
+test('recovering a staged release drops only its own unreferenced link', async t => {
+  const workspace = await releaseWorkspace(t);
+  const artifacts = join(workspace, 'artifacts');
+  const stage = join(artifacts, '.release-pending');
+  const stored = join(artifacts, document.manifest.sha256 + '.bin');
+  const staged = join(stage, 'image-' + document.manifest.sha256);
+  await mkdir(stage, { recursive: true });
+  await writeFile(staged, bytes);
+  await link(staged, stored);
+  await assert.rejects(registerRelease(workspace, project, 'stable', document, bytes), /registration is busy/);
+  assert.equal(await recoverRelease(workspace, project), true);
+  assert.deepEqual(await readdir(artifacts), []);
+  await registerRelease(workspace, project, 'stable', document, bytes);
+  await mkdir(stage);
+  await link(stored, staged);
+  assert.equal(await recoverRelease(workspace, project), true);
+  assert.equal(await checkArtifact(workspace, document.manifest), true);
+  assert.equal(await recoverRelease(workspace, project), false);
 });
 
 test('CLI resumes the durable canary demo across processes', async t => {

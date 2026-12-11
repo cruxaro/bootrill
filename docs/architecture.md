@@ -8,6 +8,8 @@ Virtual ticks make scenarios deterministic. Download interruption leaves a parti
 
 The journal records every input and its derived effects as one numbered hash-linked record. Replay recomputes effects and builds the current projection. A writer fsyncs the temporary file and publishes an unused sequence name with a same-directory hard link. Contending writers reread and retry instead of overwriting a revision. The operator receives success after the directory sync. There is one workspace, one compatible hardware class per rollout, and one active rollout at a time.
 
+Release registration serializes artifact writes in a fixed staging directory. It checks the projected release and journal capacity before staging a new image. Each new image reserves space within the 256 MiB artifact quota. Its staged and published names refer to one inode. The journal can publish a release only after the blob has been verified and synced. These operations can leave a staged inode after an interruption. Recovery drops its published link only if the verified journal contains no reference to the digest.
+
 ## Sources
 
 - [RFC 9124](https://www.rfc-editor.org/rfc/rfc9124) describes authenticated digests, compatible device classes, and manifest sequence numbers independent of firmware versions. Bootrill uses a deliberately narrow versioned JSON format.

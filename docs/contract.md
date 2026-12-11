@@ -26,8 +26,9 @@ Each dispatch binds the device and rollout to a unique `correlation` value of th
 | `mode` | `update` or `rollback` |
 | `target` and `targetDigest` | Version label and image digest the controller requests |
 | `fallback` and `fallbackDigest` | Image the device must keep available for recovery |
+| `fallbackBank` | Bank reported immediately before the first dispatch. New rollouts pin rollback to that bank. |
 
-An initially enrolled image has an operator-supplied version, an unknown digest represented by null, and simulated bank A. Registered images always have a digest.
+An initially enrolled image has an operator-supplied version, an unknown digest represented by null, and simulated bank A. Registered images always have a digest. Journals created with the earlier prior-image policy retain that behavior during replay.
 
 ## Report
 

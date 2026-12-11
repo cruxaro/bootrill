@@ -50,6 +50,8 @@ node bin/bootrill.js status --json
 
 Before any tick, `faults unit-a --file examples/recovery.json` can load a synthetic fault plan. `pause` stops dispatch while allowing in-flight reports. `resume` rechecks the same canary or wave gate before dispatching to a later cohort. `history --json` exports hash-linked lifecycle records for programmatic inspection.
 
+Release IDs can be retried with the same signed manifest and image. A workspace stores up to 256 MiB of artifact data and shares storage for identical images. If a process stops during registration, stop all release writers in that workspace, then run `recover-release --offline` before retrying. Recovery reconciles only the interrupted registration's staging and preserves every image referenced by the verified journal.
+
 ## Verify
 
 ```sh
