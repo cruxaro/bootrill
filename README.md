@@ -6,10 +6,9 @@ Bootrill runs a firmware rollout against a local simulated fleet. It shows which
 
 Use Node.js 24 or later on macOS or Linux. The CLI has no external dependencies.
 
-Sign in to GitHub CLI with an account that has access to the private repository.
 
 ```sh
-gh repo clone cruxaro/bootrill
+git clone https://github.com/cruxaro/bootrill.git
 cd bootrill
 node bin/bootrill.js demo canary --workspace ./canary-run
 node bin/bootrill.js tick --workspace ./canary-run --steps 16
